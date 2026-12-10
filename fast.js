@@ -17,6 +17,7 @@ const HEAD = {
 };
 const lockMap=new Map();
 const paymentCache=new Map();
+const orderCache=new Map();
 const API_BASE=process.env.LAVA_API_BASE || 'https://gate.lava.top';
 const TIMEOUT=12000;
 const IDLE_TIMEOUT=15*60*1000;
@@ -103,6 +104,14 @@ async function checkout(order){
   const history=await readPast(order,apiKey);
   if(history.some(i=>i.status==='COMPLETED'))return {paid:true};
   const now=Date.now(),ttl=order.currency==='RUB'?24*3600e3:15*60e3;
+  // Avoid double issuance while a new invoice is not yet visible in Lava's search index.
+  const active=orderCache.get(order.token);
+  if(active && active.exp>now){
+    const inv=await invoiceById(active.id,apiKey);
+    if(inv.status==='COMPLETED')return {paid:true};
+    if(['NEW','IN_PROGRESS'].includes(inv.status))return {url:active.url,id:active.id,reused:true};
+    orderCache.delete(order.token);
+  }
   // A fresh IN_PROGRESS invoice can still have an active Lava payment URL.
   // Reuse it BEFORE enforcing the 60-minute risk hold.
   const recent=history.find(i=>['NEW','IN_PROGRESS'].includes(i.status)&&createdMs(i)!==null&&now-createdMs(i)>=0&&now-createdMs(i)<ttl-60000);
@@ -131,7 +140,9 @@ async function checkout(order){
   const result=pickInvoice(out.body);
   if(!UUID_RE.test(result.id||'')||!isLavaUrl(result.paymentUrl))throw Error('Создан счёт Lava.top, но его ссылка неизвестна. Повторять запрос сейчас нельзя.');
   paymentCache.set(result.id,{url:result.paymentUrl,exp:now+ttl});
+  orderCache.set(order.token,{id:result.id,url:result.paymentUrl,exp:now+ttl-60000});
   setTimeout(()=>paymentCache.delete(result.id),Math.min(ttl+120000,86400000)).unref?.();
+  setTimeout(()=>{if(orderCache.get(order.token)?.id===result.id)orderCache.delete(order.token);},Math.min(ttl+120000,86400000)).unref?.();
   // Sync to Google is strictly outside checkout latency; proof is checked in Apps Script.
   setImmediate(()=>{syncToGoogle(order,result).catch(()=>console.warn('CRM sync deferred; Lava invoice already issued.'));});
   return {url:result.paymentUrl,id:result.id,reused:false};
@@ -177,83 +188,6 @@ async function sign(req,res){
 }
 async function handle(req,res){
   const url=new URL(req.url,'http://localhost');
-  if(url.pathname==='/v2/check-connection' && req.method==='GET'){
-    const result={lava:false,crmCallback:false};
-    try {
-      const u='https://gate.lava.top/api/v2/invoices?size=1&page=0';
-      const r=await fetch(u,{headers:{'X-Api-Key':process.env.LAVA_API_KEY||'','Accept':'application/json'},signal:AbortSignal.timeout(16000)});
-      result.lava=r.ok;
-      result.lavaHttp=r.status;
-      if(r.ok){const b=await r.json();result.invoiceListShape=Array.isArray(b.items)?'items':Array.isArray(b.data?.items)?'data.items':Array.isArray(b)?'array':'other';}
-    } catch(e){result.lavaError='connection_timeout_or_network';}
-    try {
-      const r=await fetch(process.env.GAS_API_URL||'',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',redirect:'follow',signal:AbortSignal.timeout(27000)});
-      const s=(await r.text()).slice(0,800);
-      result.crmCallback=r.ok && s.includes('unauthorized');
-      result.crmHttp=r.status;
-    } catch(e){result.crmError='connection_timeout_or_network';}
-    res.writeHead(result.lava&&result.crmCallback?200:503,{...HEAD,'Content-Type':'application/json; charset=utf-8'});
-    res.end(JSON.stringify(result));return true;
-  }
-  if(url.pathname==='/v2/debug-api' && req.method==='GET'){
-    const result={};
-    try {
-      const order=unpack(url.searchParams.get('o')||'');
-      const email=encodeURIComponent(order.email);
-      const base='/api/v2/invoices?buyerEmail='+email+'&page=0&size=100';
-      const tests={
-        byId:'/api/v2/invoices/'+encodeURIComponent(order.oldIds[0]),
-        noStatuses:base,
-        oneStatus:base+'&invoiceStatuses=NEW',
-        repeat:base+'&invoiceStatuses=NEW&invoiceStatuses=IN_PROGRESS&invoiceStatuses=COMPLETED&invoiceStatuses=FAILED',
-        comma:base+'&invoiceStatuses=NEW%2CIN_PROGRESS%2CCOMPLETED%2CFAILED'
-      };
-      for(const [name,path] of Object.entries(tests)){
-        try{
-          const response=await fetch('https://gate.lava.top'+path,{headers:{'X-Api-Key':process.env.LAVA_API_KEY||'','Accept':'application/json'},signal:AbortSignal.timeout(10000)});
-          const b=await response.text();
-          result[name]={http:response.status,err:response.ok?'':b.slice(0,200)};
-        }catch(e){result[name]={http:'failed'};}
-      }
-    } catch(e){result.error=String(e?.message||e).slice(0,150);}
-    res.writeHead(200,{...HEAD,'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(result));return true;
-  }
-  if(url.pathname==='/v2/debug-history' && req.method==='GET'){
-    const result={};
-    try {
-      const order=unpack(url.searchParams.get('o')||'');
-      const apiKey=process.env.LAVA_API_KEY||'';
-      const email=encodeURIComponent(order.email);
-      const expected=tag(order);
-      const cases=['NEW','IN_PROGRESS','COMPLETED','FAILED','ALL'];
-      for(const st of cases){
-        const path='/api/v2/invoices?buyerEmail='+email+'&page=0&size=100'+(st==='ALL'?'&invoiceStatuses=NEW&invoiceStatuses=IN_PROGRESS&invoiceStatuses=COMPLETED&invoiceStatuses=FAILED':'&invoiceStatuses='+st);
-        try{
-          const response=await fetch('https://gate.lava.top'+path,{headers:{'X-Api-Key':apiKey,'Accept':'application/json'},signal:AbortSignal.timeout(10000)});
-          const b=await response.json();const items=Array.isArray(b.items)?b.items:[];
-          result[st]={http:response.status,count:items.length,matched:items.filter(i=>i.clientUtm?.utm_content===expected).length,utms:items.filter(i=>!!i.clientUtm?.utm_content).length};
-        }catch(e){result[st]={error:'fetch_failed'};}
-      }
-      const id=url.searchParams.get('id');
-      if(id && UUID_RE.test(id)){
-        const inv=await invoiceById(id,apiKey);
-        result.detail={status:inv.status,match:inv.clientUtm?.utm_content===expected,hasUtm:!!inv.clientUtm?.utm_content,owner:inv.buyer?.email===order.email};
-      }
-    } catch(e){result.error=String(e?.message||e).slice(0,200);}
-    res.writeHead(200,{...HEAD,'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(result));return true;
-  }
-  if(url.pathname==='/v2/inspect-order' && req.method==='GET'){
-    const result={ok:false};
-    try {
-      const order=unpack(url.searchParams.get('o')||'');
-      const history=await readPast(order,process.env.LAVA_API_KEY||'');
-      result.ok=true;result.count=history.length;result.paid=history.some(x=>x.status==='COMPLETED');
-      result.statuses=history.map(x=>x.status);
-      result.lastCreatedKnown=history.length>0&&createdMs(history[0])!==null;
-    } catch(e){result.error=String(e?.message||e).slice(0,200);}
-    res.writeHead(result.ok?200:409,{...HEAD,'Content-Type':'application/json; charset=utf-8'});
-    res.end(JSON.stringify(result));return true;
-  }
   if(url.pathname==='/v2/ready' && req.method==='GET'){
     const ready=!!process.env.LAVA_API_KEY && !!process.env.PAYMENT_LINK_KEY;
     res.writeHead(ready?200:503,{...HEAD,'Content-Type':'application/json; charset=utf-8'});
