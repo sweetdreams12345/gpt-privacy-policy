@@ -155,6 +155,24 @@ async function sign(req,res){
 }
 async function handle(req,res){
   const url=new URL(req.url,'http://localhost');
+  if(url.pathname==='/v2/check-connection' && req.method==='GET'){
+    const result={lava:false,crmCallback:false};
+    try {
+      const u='https://gate.lava.top/api/v2/invoices?size=1&page=0';
+      const r=await fetch(u,{headers:{'X-Api-Key':process.env.LAVA_API_KEY||'','Accept':'application/json'},signal:AbortSignal.timeout(16000)});
+      result.lava=r.ok;
+      result.lavaHttp=r.status;
+      if(r.ok){const b=await r.json();result.invoiceListShape=Array.isArray(b.items)?'items':Array.isArray(b.data?.items)?'data.items':Array.isArray(b)?'array':'other';}
+    } catch(e){result.lavaError='connection_timeout_or_network';}
+    try {
+      const r=await fetch(process.env.GAS_API_URL||'',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',redirect:'follow',signal:AbortSignal.timeout(27000)});
+      const s=(await r.text()).slice(0,800);
+      result.crmCallback=r.ok && s.includes('unauthorized');
+      result.crmHttp=r.status;
+    } catch(e){result.crmError='connection_timeout_or_network';}
+    res.writeHead(result.lava&&result.crmCallback?200:503,{...HEAD,'Content-Type':'application/json; charset=utf-8'});
+    res.end(JSON.stringify(result));return true;
+  }
   if(url.pathname==='/v2/ready' && req.method==='GET'){
     const ready=!!process.env.LAVA_API_KEY && !!process.env.PAYMENT_LINK_KEY;
     res.writeHead(ready?200:503,{...HEAD,'Content-Type':'application/json; charset=utf-8'});
