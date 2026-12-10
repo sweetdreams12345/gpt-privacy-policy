@@ -55,17 +55,29 @@ async function lavaFetch(path, apiKey, method='GET', payload){
 function pickInvoice(resp){return resp?.data?.id ?resp.data:resp?.invoice?.id?resp.invoice:resp;}
 async function invoiceById(id,apiKey){const r=await lavaFetch('/api/v2/invoices/'+encodeURIComponent(id),apiKey);const inv=pickInvoice(r.body);if(!UUID_RE.test(inv.id||''))throw Error('Lava.top не вернула ID счёта');const status=normalizeStatus(inv.status);if(!['NEW','IN_PROGRESS','COMPLETED','FAILED'].includes(status))throw Error('Lava.top вернула неизвестный статус');return {...inv,status};}
 async function invoicesByEmail(order,apiKey){
-  const all=[];
-  for(let page=0;page<10;page++){
-    const u=new URLSearchParams({buyerEmail:order.email,page:String(page),size:'100'});
-    for(const s of ['NEW','IN_PROGRESS','COMPLETED','FAILED'])u.append('invoiceStatuses',s);
-    const r=await lavaFetch('/api/v2/invoices?'+u.toString(),apiKey);const data=pickInvoice(r.body);const items=Array.isArray(r.body.items)?r.body.items: (Array.isArray(r.body.data?.items)?r.body.data.items:null);
-    if(!items) throw Error('Lava.top вернула необычный список счетов. Новый счёт не создан.');
-    all.push(...items);
-    const total=Number(r.body.total??r.body.data?.total);
-    if(items.length<100 || (Number.isFinite(total)&&all.length>=total))return all;
+  // Lava applies repeated invoiceStatuses values as an intersection, not a union.
+  // Query each status independently, in parallel, then deduplicate by invoice ID.
+  const statuses=['NEW','IN_PROGRESS','COMPLETED','FAILED'];
+  const scan=async status=>{
+    const all=[];
+    for(let page=0;page<10;page++){
+      const params=new URLSearchParams({buyerEmail:order.email,page:String(page),size:'100',invoiceStatuses:status});
+      const r=await lavaFetch('/api/v2/invoices?'+params.toString(),apiKey);
+      const items=Array.isArray(r.body.items)?r.body.items:(Array.isArray(r.body.data?.items)?r.body.data.items:null);
+      if(!items)throw Error('Lava.top вернула необычный список счетов. Новый счёт не создан.');
+      all.push(...items);
+      const total=Number(r.body.total??r.body.data?.total);
+      if(items.length<100||(Number.isFinite(total)&&all.length>=total))return all;
+    }
+    throw Error('Слишком много счетов: нужна сверка в Lava.top. Новый счёт не создан.');
+  };
+  const batches=await Promise.all(statuses.map(scan));
+  const uniq=new Map();
+  for(const item of batches.flat()){
+    if(!UUID_RE.test(String(item.id||'')))throw Error('Lava.top вернула некорректный ID счёта.');
+    if(!uniq.has(item.id))uniq.set(item.id,item);
   }
-  throw Error('Слишком много счетов: нужна сверка в Lava.top. Новый счёт не создан.');
+  return [...uniq.values()];
 }
 async function readPast(order,apiKey){
   const ids=new Map();
