@@ -265,9 +265,11 @@ async function sign(req,res){
 async function handle(req,res){
   const url=new URL(req.url,'http://localhost');
   if(url.pathname==='/v2/ready' && req.method==='GET'){
-    const ready=!!process.env.LAVA_API_KEY && !!process.env.PAYMENT_LINK_KEY;
+    let store=false;
+    try{store=!!redis&&(await redis.ping())==='PONG';}catch(e){store=false;}
+    const ready=!!process.env.LAVA_API_KEY && !!process.env.PAYMENT_LINK_KEY && store;
     res.writeHead(ready?200:503,{...HEAD,'Content-Type':'application/json; charset=utf-8'});
-    res.end(JSON.stringify({ready,directLavaApi:!!process.env.LAVA_API_KEY}));
+    res.end(JSON.stringify({ready,directLavaApi:!!process.env.LAVA_API_KEY,paymentLinkCache:store}));
     return true;
   }
   if(url.pathname==='/v2/pay'&&req.method==='GET'){
