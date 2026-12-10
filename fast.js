@@ -155,6 +155,12 @@ async function sign(req,res){
 }
 async function handle(req,res){
   const url=new URL(req.url,'http://localhost');
+  if(url.pathname==='/v2/ready' && req.method==='GET'){
+    const ready=!!process.env.LAVA_API_KEY && !!process.env.PAYMENT_LINK_KEY;
+    res.writeHead(ready?200:503,{...HEAD,'Content-Type':'application/json; charset=utf-8'});
+    res.end(JSON.stringify({ready,directLavaApi:!!process.env.LAVA_API_KEY}));
+    return true;
+  }
   if(url.pathname==='/v2/pay'&&req.method==='GET'){
     try{initial(res,url.searchParams.get('o')||'');}catch(e){reply(res,404,'Ссылка недействительна','Обратитесь к организатору за новой ссылкой.');}return true;
   }
