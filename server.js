@@ -11,7 +11,7 @@ const HEADERS = {
   'Referrer-Policy': 'no-referrer',
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
-  'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+  'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'self' https://app.lava.top; base-uri 'none'; frame-ancestors 'none'"
 };
 function html(res, status, content, extra) {
   res.writeHead(status, {...HEADERS,'Content-Type':'text/html; charset=utf-8', ...(extra||{})});
