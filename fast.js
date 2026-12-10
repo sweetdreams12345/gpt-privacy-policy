@@ -101,7 +101,17 @@ async function checkout(order){
     if(isLavaUrl(url))return {url,id:recent.id,reused:true};
     throw Error('Предыдущий счёт ещё действителен, но Lava.top не вернула ссылку. Попробуйте позже.');
   }
-  const progress=history.filter(i=>i.status==='IN_PROGRESS'&&(createdMs(i)===null||now-createdMs(i)<PROCESSING_HOLD));
+  const progress=history.filter(i=>{
+    if(i.status!=='IN_PROGRESS')return false;
+    const issued=createdMs(i);
+    if(issued===null||now-issued<0)return true;
+    const age=now-issued;
+    // During the published invoice TTL plus a three-minute grace period, do not issue another.
+    if(age<ttl+3*60*1000)return true;
+    // If a customer actually entered card details, hold for a bank result longer.
+    const bankSignal=!!String(i.buyer?.cardMask||'').trim() || !!i.receipt?.id;
+    return bankSignal && age<PROCESSING_HOLD;
+  });
   if(progress.length){throw Error('Предыдущий платёж ещё обрабатывается. Чтобы избежать двойного списания, повторный счёт пока не создаётся.');}
   const request={email:order.email,offerId:order.offerId,currency:order.currency,amount:order.amount,clientUtm:{utm_source:'ilioshots_crm',utm_medium:'oneclick',utm_campaign:'reels3',utm_content:tag(order)}};
   const out=await lavaFetch('/api/v3/invoice',apiKey,'POST',request);
