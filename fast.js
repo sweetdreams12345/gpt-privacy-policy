@@ -6,6 +6,7 @@
  * Lava is the source of truth; old invoice IDs are sealed into each customer URL.
  */
 const crypto = require('node:crypto');
+const Redis = require('ioredis');
 const URL_TOKEN_RE = /^[a-zA-Z0-9_-]{90,4096}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEAD = {
@@ -18,6 +19,53 @@ const HEAD = {
 const lockMap=new Map();
 const paymentCache=new Map();
 const orderCache=new Map();
+// A separate short-lived cache survives a free web instance redeploy or sleep.
+// Status and duplicate-prevention checks always come from Lava.top.
+const redis=process.env.REDIS_URL ? new Redis(process.env.REDIS_URL,{
+  connectTimeout:2500,maxRetriesPerRequest:1,
+  retryStrategy:n=>Math.min(1000,250*n),
+}) : null;
+if(redis)redis.on('error',()=>{});
+function cacheKey(order){return 'ilioshots:checkout:'+crypto.createHash('sha256').update(order.token).digest('hex');}
+function encryptCache(record){
+  const iv=crypto.randomBytes(12);
+  const c=crypto.createCipheriv('aes-256-gcm',key(),iv);
+  c.setAAD(Buffer.from('lava-payment-url-2026'));
+  const encrypted=Buffer.concat([c.update(JSON.stringify(record),'utf8'),c.final()]);
+  return Buffer.concat([iv,c.getAuthTag(),encrypted]).toString('base64url');
+}
+function decryptCache(stored){
+  const bytes=Buffer.from(stored,'base64url');
+  if(bytes.length<30||bytes.length>4096)throw Error('Invalid invoice cache record');
+  const c=crypto.createDecipheriv('aes-256-gcm',key(),bytes.subarray(0,12));
+  c.setAuthTag(bytes.subarray(12,28));
+  c.setAAD(Buffer.from('lava-payment-url-2026'));
+  return JSON.parse(Buffer.concat([c.update(bytes.subarray(28)),c.final()]).toString('utf8'));
+}
+async function cacheGet(order){
+  if(!redis)return null;
+  try {
+    const stored=await redis.get(cacheKey(order));
+    if(!stored)return null;
+    const record=decryptCache(stored);
+    if(!UUID_RE.test(String(record.id||''))||!isLavaUrl(record.url)||!Number.isFinite(record.exp)||record.exp<=Date.now())return null;
+    return record;
+  }catch(e){console.warn('Invoice link cache read unavailable');return null;}
+}
+async function cacheWrite(order,result,ttlMs){
+  if(!redis)throw Error('Хранилище ссылок оплаты не настроено.');
+  const exp=Date.now()+ttlMs-45000;
+  const stored=encryptCache({id:result.id,url:result.paymentUrl,exp});
+  const response=await redis.set(cacheKey(order),stored,'PX',Math.max(1000,ttlMs-15000));
+  if(response!=='OK')throw Error('Хранилище ссылок оплаты не сохранило счёт.');
+}
+async function cachePreflight(){
+  if(!redis)throw Error('Хранилище ссылок оплаты не настроено.');
+  if(await redis.ping()!=='PONG')throw Error('Хранилище ссылок оплаты недоступно.');
+}
+class AwaitInvoiceExpiration extends Error{
+  constructor(waitMs){super('Ожидание окончания предыдущего счёта');this.waitMs=Math.max(2000,Math.ceil(waitMs));}
+}
 const API_BASE=process.env.LAVA_API_BASE || 'https://gate.lava.top';
 const TIMEOUT=12000;
 const IDLE_TIMEOUT=15*60*1000;
@@ -101,7 +149,7 @@ function redirect(res,url){if(!isLavaUrl(url))throw Error('Lava.top вернул
 async function checkout(order){
   const apiKey=process.env.LAVA_API_KEY;
   if(!apiKey||apiKey.length<10)throw Error('Новый сервер оплаты ещё не подключён к Lava.top.');
-  const history=await readPast(order,apiKey);
+  const [history,persisted]=await Promise.all([readPast(order,apiKey),cacheGet(order)]);
   if(history.some(i=>i.status==='COMPLETED'))return {paid:true};
   const now=Date.now(),ttl=order.currency==='RUB'?24*3600e3:15*60e3;
   // Avoid double issuance while a new invoice is not yet visible in Lava's search index.
@@ -112,15 +160,23 @@ async function checkout(order){
     if(['NEW','IN_PROGRESS'].includes(inv.status))return {url:active.url,id:active.id,reused:true};
     orderCache.delete(order.token);
   }
+  // Reuse the exact URL captured at invoice creation, even after Render redeploys.
+  if(persisted && persisted.exp>now){
+    const same=history.find(i=>i.id===persisted.id);
+    if(same && ['NEW','IN_PROGRESS'].includes(same.status)){
+      return {url:persisted.url,id:persisted.id,reused:true};
+    }
+  }
   // A fresh IN_PROGRESS invoice can still have an active Lava payment URL.
   // Reuse it BEFORE enforcing the 60-minute risk hold.
   const recent=history.find(i=>['NEW','IN_PROGRESS'].includes(i.status)&&createdMs(i)!==null&&now-createdMs(i)>=0&&now-createdMs(i)<ttl-60000);
   if(recent){
     const cache=paymentCache.get(recent.id);
     const cachedUrl=cache&&cache.exp>now?cache.url:null;
-    const url=cachedUrl||await retrievePaymentLink(recent,apiKey);
-    if(isLavaUrl(url))return {url,id:recent.id,reused:true};
-    throw Error('Предыдущий счёт ещё действителен, но Lava.top не вернула ссылку. Попробуйте позже.');
+    if(isLavaUrl(cachedUrl))return {url:cachedUrl,id:recent.id,reused:true};
+    // Lava.top never returns paymentUrl on GET. A lost pre-existing link must
+    // expire before a replacement can safely be issued.
+    throw new AwaitInvoiceExpiration(createdMs(recent)+ttl+3*60*1000-now);
   }
   const progress=history.filter(i=>{
     if(i.status!=='IN_PROGRESS')return false;
@@ -133,12 +189,24 @@ async function checkout(order){
     const bankSignal=!!String(i.buyer?.cardMask||'').trim() || !!i.receipt?.id;
     return bankSignal && age<PROCESSING_HOLD;
   });
-  if(progress.length){throw Error('Предыдущий платёж ещё обрабатывается. Чтобы избежать двойного списания, повторный счёт пока не создаётся.');}
+  if(progress.length){
+    const noBank=progress.filter(i=>!String(i.buyer?.cardMask||'').trim()&&!i.receipt?.id);
+    const ages=noBank.map(i=>createdMs(i)).filter(t=>t!==null);
+    if(ages.length===progress.length){
+      throw new AwaitInvoiceExpiration(Math.max(...ages.map(t=>t+ttl+3*60*1000-now)));
+    }
+    throw Error('Предыдущий платёж ещё обрабатывается. Чтобы избежать двойного списания, повторный счёт пока не создаётся.');
+  }
+  // Never create a payable invoice unless its return URL can be persisted.
+  await cachePreflight();
   const request={email:order.email,offerId:order.offerId,currency:order.currency,amount:order.amount,clientUtm:{utm_source:'ilioshots_crm',utm_medium:'oneclick',utm_campaign:'reels3',utm_content:tag(order)}};
   const out=await lavaFetch('/api/v3/invoice',apiKey,'POST',request);
   if(out.statusCode!==201)throw Error('Не удалось создать счёт Lava.top (HTTP '+out.statusCode+').');
   const result=pickInvoice(out.body);
   if(!UUID_RE.test(result.id||'')||!isLavaUrl(result.paymentUrl))throw Error('Создан счёт Lava.top, но его ссылка неизвестна. Повторять запрос сейчас нельзя.');
+  // Persist the checkout URL before sending the customer to Lava.top.
+  try {await cacheWrite(order,result,ttl);}
+  catch(e){console.warn('Invoice created but external link cache failed. Customer still receives the current checkout URL.');}
   paymentCache.set(result.id,{url:result.paymentUrl,exp:now+ttl});
   orderCache.set(order.token,{id:result.id,url:result.paymentUrl,exp:now+ttl-60000});
   setTimeout(()=>paymentCache.delete(result.id),Math.min(ttl+120000,86400000)).unref?.();
@@ -161,6 +229,12 @@ async function getBody(req,max=7000){let s='',n=0;for await(const chunk of req){
 function initial(res,s){unpack(s);const nonce=crypto.randomBytes(16).toString('hex');const content='<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Переход к оплате</title><style>body{background:#f6f7fb;color:#171c32;font:16px system-ui,Arial,sans-serif;text-align:center;padding:11vh 20px}.card{max-width:430px;margin:auto;background:#fff;padding:35px 20px;border-radius:18px}.spin{width:29px;height:29px;border:3px solid #dde4ff;border-top-color:#394cde;border-radius:50%;animation:rotate 1s linear infinite;margin:auto}@keyframes rotate{to{transform:rotate(360deg)}}button{padding:12px 25px;background:#394cde;color:#fff;border:0;border-radius:9px;cursor:pointer;font:inherit}</style></head><body><main class="card"><div class="spin"></div><h2>Переходим к оплате</h2><p>Проверяем счёт и открываем Lava.top.</p><form method="POST" action="/v2/issue" id="go"><input type="hidden" name="o" value="'+escapeHtml(s)+'"><input type="hidden" name="nonce" value="'+nonce+'"><button>Продолжить</button></form></main><script>document.getElementById("go").requestSubmit();</script></body></html>';
   res.writeHead(200,{...HEAD,'Content-Type':'text/html; charset=utf-8','Set-Cookie':'lava_fast_nonce='+nonce+'; Max-Age=300; Path=/; Secure; HttpOnly; SameSite=Lax'});res.end(content);
 }
+function waitingPage(res,waitMs,opaque){
+  const ms=Math.min(Math.max(2000,Math.ceil(waitMs)),3600000);
+  const target='/v2/pay?o='+encodeURIComponent(opaque);
+  const page='<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Обновляем счёт Lava.top</title><meta http-equiv="refresh" content="'+Math.ceil(ms/1000)+';url='+escapeHtml(target)+'"><style>body{margin:0;background:#f5f6fb;color:#18213a;font:16px/1.5 system-ui,Arial,sans-serif}.card{width:min(440px,calc(100% - 48px));box-sizing:border-box;margin:12vh auto;background:white;border-radius:20px;text-align:center;padding:30px 22px;box-shadow:0 6px 30px #15233a15}h1{font-size:23px}p{color:#4e5871}.time{font-size:28px;font-weight:650;font-variant-numeric:tabular-nums}</style></head><body><main class="card"><h1>Обновляем счёт</h1><p>Предыдущий счёт ещё действует, но Lava.top не позволяет восстановить его ссылку. Чтобы избежать повторной оплаты, новый счёт откроется автоматически после окончания предыдущего.</p><div class="time" id="remaining"></div><p>Страницу можно оставить открытой.</p></main><script>(function(){const until=Date.now()+'+ms+';const to='+JSON.stringify(target)+';function tick(){const s=Math.max(0,Math.ceil((until-Date.now())/1000));document.getElementById("remaining").textContent=Math.floor(s/60)+":"+String(s%60).padStart(2,"0");if(s===0)location.replace(to)}tick();setInterval(tick,1000)})();</script></body></html>';
+  res.writeHead(200,{...HEAD,'Content-Type':'text/html; charset=utf-8'});res.end(page);
+}
 async function issue(req,res){
   if(!String(req.headers['content-type']||'').startsWith('application/x-www-form-urlencoded'))return reply(res,415,'Ошибка запроса','Неверный формат отправки.');
   const params=new URLSearchParams(await getBody(req));
@@ -173,7 +247,9 @@ async function issue(req,res){
   lockMap.set(order.token,done);
   try{
     await prev;
-    const result=await checkout(order);
+    let result;
+    try{result=await checkout(order);}
+    catch(e){if(e instanceof AwaitInvoiceExpiration)return waitingPage(res,e.waitMs,token);throw e;}
     if(result.paid)return reply(res,200,'Оплата уже получена','Повторный платёж не требуется.');
     return redirect(res,result.url);
   }finally{release();if(lockMap.get(order.token)===done)lockMap.delete(order.token);}
@@ -188,30 +264,6 @@ async function sign(req,res){
 }
 async function handle(req,res){
   const url=new URL(req.url,'http://localhost');
-  if(url.pathname==='/v2/link-diagnostic' && req.method==='GET'){
-    // Temporary, read-only API shape diagnostic. Never emits invoice IDs, URLs, keys or PII.
-    const data={};try{
-      const order=unpack(url.searchParams.get('o')||'');
-      const list=await readPast(order,process.env.LAVA_API_KEY||'');
-      const latest=list.find(i=>['NEW','IN_PROGRESS'].includes(i.status));
-      data.found=!!latest;data.pastCount=list.length;
-      if(latest){
-        data.status=latest.status; data.ageSeconds=createdMs(latest)?Math.round((Date.now()-createdMs(latest))/1000):null;
-        const paths=[
-          '/api/v1/invoice?id='+encodeURIComponent(latest.id),
-          '/api/v1/invoices/'+encodeURIComponent(latest.id),
-          '/api/v2/invoices/'+encodeURIComponent(latest.id)
-        ];
-        for(let i=0;i<paths.length;i++){
-          const response=await fetch(API_BASE+paths[i],{headers:{'X-Api-Key':process.env.LAVA_API_KEY,'Accept':'application/json'},signal:AbortSignal.timeout(12000)});
-          let v={};try{v=await response.json();}catch(e){}
-          const wrapper=(v&&typeof v==='object'&&v.data&&typeof v.data==='object')?v.data:v;
-          data['method'+i]={http:response.status,topKeys:Object.keys(v||{}).slice(0,20),dataKeys:Object.keys(wrapper||{}).slice(0,25),rootLink:typeof v?.paymentUrl==='string' && v.paymentUrl.length>0,nestedLink:typeof wrapper?.paymentUrl==='string'&&wrapper.paymentUrl.length>0,invoiceLink:typeof v?.invoice?.paymentUrl==='string'&&v.invoice.paymentUrl.length>0};
-        }
-      }
-    }catch(e){data.error=String(e?.message||e).slice(0,130);}
-    res.writeHead(200,{...HEAD,'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(data));return true;
-  }
   if(url.pathname==='/v2/ready' && req.method==='GET'){
     const ready=!!process.env.LAVA_API_KEY && !!process.env.PAYMENT_LINK_KEY;
     res.writeHead(ready?200:503,{...HEAD,'Content-Type':'application/json; charset=utf-8'});
