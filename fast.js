@@ -53,7 +53,7 @@ async function lavaFetch(path, apiKey, method='GET', payload){
   return {body,statusCode:r.status};
 }
 function pickInvoice(resp){return resp?.data?.id ?resp.data:resp?.invoice?.id?resp.invoice:resp;}
-async function invoiceById(id,apiKey){const r=await lavaFetch('/api/v2/invoices/'+encodeURIComponent(id),apiKey);const inv=pickInvoice(r.body);if(!UUID_RE.test(inv.id||''))throw Error('Lava.top не вернула ID счёта');const status=normalizeStatus(inv.status);if(!['NEW','IN_PROGRESS','COMPLETED','FAILED','CANCELLED'].includes(status))throw Error('Lava.top вернула неизвестный статус');return {...inv,status};}
+async function invoiceById(id,apiKey){const r=await lavaFetch('/api/v2/invoices/'+encodeURIComponent(id),apiKey);const inv=pickInvoice(r.body);if(!UUID_RE.test(inv.id||''))throw Error('Lava.top не вернула ID счёта');const status=normalizeStatus(inv.status);if(!['NEW','IN_PROGRESS','COMPLETED','FAILED'].includes(status))throw Error('Lava.top вернула неизвестный статус');return {...inv,status};}
 async function invoicesByEmail(order,apiKey){
   const all=[];
   for(let page=0;page<10;page++){
