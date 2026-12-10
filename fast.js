@@ -173,6 +173,18 @@ async function handle(req,res){
     res.writeHead(result.lava&&result.crmCallback?200:503,{...HEAD,'Content-Type':'application/json; charset=utf-8'});
     res.end(JSON.stringify(result));return true;
   }
+  if(url.pathname==='/v2/inspect-order' && req.method==='GET'){
+    const result={ok:false};
+    try {
+      const order=unpack(url.searchParams.get('o')||'');
+      const history=await readPast(order,process.env.LAVA_API_KEY||'');
+      result.ok=true;result.count=history.length;result.paid=history.some(x=>x.status==='COMPLETED');
+      result.statuses=history.map(x=>x.status);
+      result.lastCreatedKnown=history.length>0&&createdMs(history[0])!==null;
+    } catch(e){result.error=String(e?.message||e).slice(0,200);}
+    res.writeHead(result.ok?200:409,{...HEAD,'Content-Type':'application/json; charset=utf-8'});
+    res.end(JSON.stringify(result));return true;
+  }
   if(url.pathname==='/v2/ready' && req.method==='GET'){
     const ready=!!process.env.LAVA_API_KEY && !!process.env.PAYMENT_LINK_KEY;
     res.writeHead(ready?200:503,{...HEAD,'Content-Type':'application/json; charset=utf-8'});
