@@ -188,6 +188,30 @@ async function sign(req,res){
 }
 async function handle(req,res){
   const url=new URL(req.url,'http://localhost');
+  if(url.pathname==='/v2/link-diagnostic' && req.method==='GET'){
+    // Temporary, read-only API shape diagnostic. Never emits invoice IDs, URLs, keys or PII.
+    const data={};try{
+      const order=unpack(url.searchParams.get('o')||'');
+      const list=await readPast(order,process.env.LAVA_API_KEY||'');
+      const latest=list.find(i=>['NEW','IN_PROGRESS'].includes(i.status));
+      data.found=!!latest;data.pastCount=list.length;
+      if(latest){
+        data.status=latest.status; data.ageSeconds=createdMs(latest)?Math.round((Date.now()-createdMs(latest))/1000):null;
+        const paths=[
+          '/api/v1/invoice?id='+encodeURIComponent(latest.id),
+          '/api/v1/invoices/'+encodeURIComponent(latest.id),
+          '/api/v2/invoices/'+encodeURIComponent(latest.id)
+        ];
+        for(let i=0;i<paths.length;i++){
+          const response=await fetch(API_BASE+paths[i],{headers:{'X-Api-Key':process.env.LAVA_API_KEY,'Accept':'application/json'},signal:AbortSignal.timeout(12000)});
+          let v={};try{v=await response.json();}catch(e){}
+          const wrapper=(v&&typeof v==='object'&&v.data&&typeof v.data==='object')?v.data:v;
+          data['method'+i]={http:response.status,topKeys:Object.keys(v||{}).slice(0,20),dataKeys:Object.keys(wrapper||{}).slice(0,25),rootLink:typeof v?.paymentUrl==='string' && v.paymentUrl.length>0,nestedLink:typeof wrapper?.paymentUrl==='string'&&wrapper.paymentUrl.length>0,invoiceLink:typeof v?.invoice?.paymentUrl==='string'&&v.invoice.paymentUrl.length>0};
+        }
+      }
+    }catch(e){data.error=String(e?.message||e).slice(0,130);}
+    res.writeHead(200,{...HEAD,'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(data));return true;
+  }
   if(url.pathname==='/v2/ready' && req.method==='GET'){
     const ready=!!process.env.LAVA_API_KEY && !!process.env.PAYMENT_LINK_KEY;
     res.writeHead(ready?200:503,{...HEAD,'Content-Type':'application/json; charset=utf-8'});
