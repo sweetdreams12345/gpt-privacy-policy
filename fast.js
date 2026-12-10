@@ -206,6 +206,30 @@ async function handle(req,res){
     } catch(e){result.error=String(e?.message||e).slice(0,150);}
     res.writeHead(200,{...HEAD,'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(result));return true;
   }
+  if(url.pathname==='/v2/debug-history' && req.method==='GET'){
+    const result={};
+    try {
+      const order=unpack(url.searchParams.get('o')||'');
+      const apiKey=process.env.LAVA_API_KEY||'';
+      const email=encodeURIComponent(order.email);
+      const expected=tag(order);
+      const cases=['NEW','IN_PROGRESS','COMPLETED','FAILED','ALL'];
+      for(const st of cases){
+        const path='/api/v2/invoices?buyerEmail='+email+'&page=0&size=100'+(st==='ALL'?'&invoiceStatuses=NEW&invoiceStatuses=IN_PROGRESS&invoiceStatuses=COMPLETED&invoiceStatuses=FAILED':'&invoiceStatuses='+st);
+        try{
+          const response=await fetch('https://gate.lava.top'+path,{headers:{'X-Api-Key':apiKey,'Accept':'application/json'},signal:AbortSignal.timeout(10000)});
+          const b=await response.json();const items=Array.isArray(b.items)?b.items:[];
+          result[st]={http:response.status,count:items.length,matched:items.filter(i=>i.clientUtm?.utm_content===expected).length,utms:items.filter(i=>!!i.clientUtm?.utm_content).length};
+        }catch(e){result[st]={error:'fetch_failed'};}
+      }
+      const id=url.searchParams.get('id');
+      if(id && UUID_RE.test(id)){
+        const inv=await invoiceById(id,apiKey);
+        result.detail={status:inv.status,match:inv.clientUtm?.utm_content===expected,hasUtm:!!inv.clientUtm?.utm_content,owner:inv.buyer?.email===order.email};
+      }
+    } catch(e){result.error=String(e?.message||e).slice(0,200);}
+    res.writeHead(200,{...HEAD,'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(result));return true;
+  }
   if(url.pathname==='/v2/inspect-order' && req.method==='GET'){
     const result={ok:false};
     try {
