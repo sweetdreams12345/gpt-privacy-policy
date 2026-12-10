@@ -173,6 +173,29 @@ async function handle(req,res){
     res.writeHead(result.lava&&result.crmCallback?200:503,{...HEAD,'Content-Type':'application/json; charset=utf-8'});
     res.end(JSON.stringify(result));return true;
   }
+  if(url.pathname==='/v2/debug-api' && req.method==='GET'){
+    const result={};
+    try {
+      const order=unpack(url.searchParams.get('o')||'');
+      const email=encodeURIComponent(order.email);
+      const base='/api/v2/invoices?buyerEmail='+email+'&page=0&size=100';
+      const tests={
+        byId:'/api/v2/invoices/'+encodeURIComponent(order.oldIds[0]),
+        noStatuses:base,
+        oneStatus:base+'&invoiceStatuses=NEW',
+        repeat:base+'&invoiceStatuses=NEW&invoiceStatuses=IN_PROGRESS&invoiceStatuses=COMPLETED&invoiceStatuses=FAILED',
+        comma:base+'&invoiceStatuses=NEW%2CIN_PROGRESS%2CCOMPLETED%2CFAILED'
+      };
+      for(const [name,path] of Object.entries(tests)){
+        try{
+          const response=await fetch('https://gate.lava.top'+path,{headers:{'X-Api-Key':process.env.LAVA_API_KEY||'','Accept':'application/json'},signal:AbortSignal.timeout(10000)});
+          const b=await response.text();
+          result[name]={http:response.status,err:response.ok?'':b.slice(0,200)};
+        }catch(e){result[name]={http:'failed'};}
+      }
+    } catch(e){result.error=String(e?.message||e).slice(0,150);}
+    res.writeHead(200,{...HEAD,'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(result));return true;
+  }
   if(url.pathname==='/v2/inspect-order' && req.method==='GET'){
     const result={ok:false};
     try {
