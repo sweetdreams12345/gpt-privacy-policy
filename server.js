@@ -1,5 +1,6 @@
 'use strict';
 const http = require('node:http');
+const fast = require('./fast.js');
 const crypto = require('node:crypto');
 
 const PORT = Number(process.env.PORT) || 10000;
@@ -82,6 +83,7 @@ async function checkout(req,res){
 }
 const server=http.createServer(async(req,res)=>{
   try {
+    if(await fast.handle(req,res)) return;
     const u=new URL(req.url,'http://localhost');
     if(u.pathname==='/health' && req.method==='GET'){
       res.writeHead(200,{...HEADERS,'Content-Type':'text/plain; charset=utf-8'});return res.end('ok');
