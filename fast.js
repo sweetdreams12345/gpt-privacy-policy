@@ -13,7 +13,7 @@ const HEAD = {
   'Referrer-Policy':'no-referrer',
   'X-Content-Type-Options':'nosniff',
   'X-Frame-Options':'DENY',
-  'Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+  'Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self' https://app.lava.top; frame-ancestors 'none'"
 };
 const lockMap=new Map();
 const paymentCache=new Map();
