@@ -58,7 +58,7 @@ async function invoicesByEmail(order,apiKey){
   const all=[];
   for(let page=0;page<10;page++){
     const u=new URLSearchParams({buyerEmail:order.email,page:String(page),size:'100'});
-    for(const s of ['NEW','IN_PROGRESS','COMPLETED','FAILED','CANCELLED'])u.append('invoiceStatuses',s);
+    for(const s of ['NEW','IN_PROGRESS','COMPLETED','FAILED'])u.append('invoiceStatuses',s);
     const r=await lavaFetch('/api/v2/invoices?'+u.toString(),apiKey);const data=pickInvoice(r.body);const items=Array.isArray(r.body.items)?r.body.items: (Array.isArray(r.body.data?.items)?r.body.data.items:null);
     if(!items) throw Error('Lava.top вернула необычный список счетов. Новый счёт не создан.');
     all.push(...items);
